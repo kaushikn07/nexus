@@ -53,7 +53,14 @@ async def synthesize(llm, question: str, evidence: list[Evidence], plan, max_tok
     prompt = (f"Question: {question}\nRoute: {plan.category} via {', '.join(plan.paths)}\n\n"
               f"Excerpts:\n{context}\n\nAnswer the question using only these excerpts, with citations.")
     try:
-        answer = await llm.complete(prompt, system=SYSTEM, max_tokens=max_tokens, temperature=0.1)
+        try:
+            answer = await llm.complete(prompt, system=SYSTEM, max_tokens=max_tokens, temperature=0.1)
+        except Exception as exc:  # noqa: BLE001
+            # the free tier rate-limits the larger model; the lite model still answers, and a
+            # lite answer beats falling back to raw excerpt text
+            log.warning("primary model failed (%s), retrying on the fast model", exc)
+            answer = await llm.complete(prompt, system=SYSTEM, max_tokens=max_tokens,
+                                        temperature=0.1, fast=True)
         if not answer:
             raise RuntimeError("empty completion")
         if not re.search(r"\[\d+\]", answer):
