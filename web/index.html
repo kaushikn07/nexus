@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Nexus — financial document intelligence</title>
+<link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="mark">◈</span>
+    <div>
+      <h1>NEXUS</h1>
+      <p class="tag">agentic retrieval over financial filings</p>
+    </div>
+  </div>
+  <div class="status" id="status"></div>
+</header>
+
+<main class="layout">
+  <aside class="panel left">
+    <section class="block">
+      <h2>Ingest</h2>
+      <div id="drop" class="drop">
+        <input type="file" id="file" accept="application/pdf" hidden />
+        <p><strong>Drop a 10-K or annual report</strong></p>
+        <p class="muted">or <button class="link" id="pick">choose a PDF</button></p>
+      </div>
+      <div class="row">
+        <input id="company" placeholder="Company (optional)" />
+        <select id="docType">
+          <option>10-K</option><option>10-Q</option><option>Annual report</option><option>Earnings release</option>
+        </select>
+      </div>
+      <label class="check"><input type="checkbox" id="useLlm" checked /> LLM extraction (HyDE + metrics)</label>
+      <div id="stages" class="stages"></div>
+    </section>
+
+    <section class="block grow">
+      <h2>Library <span class="count" id="docCount">0</span></h2>
+      <div id="docs" class="docs"></div>
+    </section>
+
+    <section class="block">
+      <h2>Stores</h2>
+      <div id="stores" class="stores"></div>
+    </section>
+  </aside>
+
+  <section class="panel center">
+    <div id="chat" class="chat">
+      <div class="welcome" id="welcome">
+        <h2>Ask the filings.</h2>
+        <p class="muted">Upload a filing, then ask about revenue, risks, segments, or how two companies relate.
+          Every answer shows the retrieval path it came from and the page it cites.</p>
+        <div class="samples" id="samples"></div>
+      </div>
+    </div>
+    <form id="ask" class="ask">
+      <textarea id="q" rows="1" placeholder="What was revenue in fiscal 2023, and how did it change?"></textarea>
+      <label class="check small"><input type="checkbox" id="noCache" /> bypass cache</label>
+      <button type="submit" id="send">Ask</button>
+    </form>
+  </section>
+
+  <aside class="panel right">
+    <section class="block grow">
+      <h2>Sources</h2>
+      <div id="sources" class="sources"><p class="muted">Citations from the last answer appear here.</p></div>
+    </section>
+    <section class="block">
+      <h2>Trace</h2>
+      <div id="trace" class="trace"><p class="muted">Agent steps for multi-hop questions.</p></div>
+    </section>
+  </aside>
+</main>
+<script src="/static/app.js"></script>
+</body>
+</html>

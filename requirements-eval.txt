@@ -1,0 +1,6 @@
+# Evaluation / CI only (never loaded in the web process)
+-r requirements.txt
+ragas==0.2.6
+mlflow==2.19.0
+pandas==2.2.3
+datasets==3.2.0

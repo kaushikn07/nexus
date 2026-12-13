@@ -1,0 +1,24 @@
+# Local development: Neo4j + Redis in containers, Postgres+pgvector can be the same
+# compose file or a Neon branch. `docker compose up` then `uvicorn app.api.main:app`.
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: nexus
+      POSTGRES_PASSWORD: nexus
+      POSTGRES_DB: nexus
+    ports: ["5432:5432"]
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+  neo4j:
+    image: neo4j:5.26-community
+    environment:
+      NEO4J_AUTH: neo4j/nexus-dev-password
+      NEO4J_server_memory_heap_max__size: 512M
+    ports: ["7474:7474", "7687:7687"]
+    volumes: ["neodata:/data"]
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+volumes:
+  pgdata:
+  neodata:

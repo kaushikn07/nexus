@@ -1,0 +1,71 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install runtime deps
+        run: |
+          pip install -r requirements.txt pytest
+      - name: Unit tests
+        run: pytest -q tests
+
+  eval-gate:
+    # Faithfulness gate: runs the eval set against a throwaway Neon branch, logs to MLflow,
+    # and fails the build when faithfulness drops below the gate (default 0.75).
+    needs: unit
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    env:
+      NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+      NEON_PROJECT_ID: ${{ secrets.NEON_PROJECT_ID }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      NEO4J_URI: ${{ secrets.NEO4J_URI }}
+      NEO4J_PASSWORD: ${{ secrets.NEO4J_PASSWORD }}
+      REDIS_URL: ${{ secrets.REDIS_URL }}
+      FAITHFULNESS_GATE: "0.75"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install eval deps
+        run: pip install -r requirements-eval.txt
+      - name: Warm embedding model
+        run: python -c "from app.ingest.embedder import Embedder; e=Embedder(); e.load(); print(e.info())"
+      - name: Create Neon branch for this run
+        id: branch
+        if: env.NEON_API_KEY != ''
+        run: |
+          BRANCH=$(curl -s -X POST "https://console.neon.tech/api/v2/projects/$NEON_PROJECT_ID/branches" \
+            -H "Authorization: Bearer $NEON_API_KEY" -H "Content-Type: application/json" \
+            -d "{\"branch\":{\"name\":\"ci-${{ github.run_id }}\"}}" | jq -r '.branch.id')
+          echo "branch_id=$BRANCH" >> "$GITHUB_OUTPUT"
+          CONN=$(curl -s "https://console.neon.tech/api/v2/projects/$NEON_PROJECT_ID/connection_uri?branch_id=$BRANCH&database_name=neondb&role_name=neondb_owner" \
+            -H "Authorization: Bearer $NEON_API_KEY" | jq -r '.uri')
+          echo "DATABASE_URL=$CONN" >> "$GITHUB_ENV"
+      - name: Seed the branch
+        if: env.DATABASE_URL != ''
+        run: python -m app.eval.seed_from_fixtures || echo "no fixtures in this checkout"
+      - name: RAGAS + MLflow eval gate
+        run: python -m app.eval.run_eval --label "ci-${{ github.run_id }}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eval-rows
+          path: |
+            /tmp/nexus_eval_rows.json
+            mlruns/**
+      - name: Delete Neon branch
+        if: always() && steps.branch.outputs.branch_id != ''
+        run: |
+          curl -s -X DELETE "https://console.neon.tech/api/v2/projects/$NEON_PROJECT_ID/branches/${{ steps.branch.outputs.branch_id }}" \
+            -H "Authorization: Bearer $NEON_API_KEY" || true

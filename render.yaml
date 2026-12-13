@@ -1,0 +1,35 @@
+services:
+  - type: web
+    name: nexus
+    runtime: docker
+    plan: free
+    region: virginia
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: DATABASE_URL          # Neon, Postgres + pgvector
+        sync: false
+      - key: NEO4J_URI             # Neo4j Aura
+        sync: false
+      - key: NEO4J_USER
+        value: neo4j
+      - key: NEO4J_PASSWORD
+        sync: false
+      - key: NEO4J_DATABASE
+        value: neo4j
+      - key: REDIS_URL             # Render Key Value, wired automatically
+        fromService:
+          type: keyvalue
+          name: nexus-cache
+          property: connectionString
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: HF_TOKEN              # DeBERTa NLI via HF Inference API
+        sync: false
+      - key: FAITHFULNESS_GATE
+        value: "0.75"
+  - type: keyvalue
+    name: nexus-cache
+    plan: free
+    region: virginia
+    ipAllowList: []

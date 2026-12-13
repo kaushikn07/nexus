@@ -1,0 +1,172 @@
+"""Financial metric extraction: table/regex pass first, LLM pass only for what the tables miss.
+
+Everything lands in the financial_metrics table with a normalised metric key, the label as
+printed, a scale multiplier and the page it came from, so SQL answers can cite a page.
+"""
+from __future__ import annotations
+
+import logging
+import re
+from typing import Optional
+
+log = logging.getLogger(__name__)
+
+METRIC_MAP = {
+    "total revenue": "revenue", "total revenues": "revenue", "net revenue": "revenue",
+    "revenues": "revenue", "revenue": "revenue", "net sales": "revenue", "total net sales": "revenue",
+    "net income": "net_income", "net earnings": "net_income", "net loss": "net_income",
+    "operating income": "operating_income", "income from operations": "operating_income",
+    "gross profit": "gross_profit", "gross margin": "gross_margin",
+    "diluted earnings per share": "eps_diluted", "basic earnings per share": "eps_basic",
+    "earnings per share": "eps_diluted", "diluted eps": "eps_diluted",
+    "total assets": "total_assets", "total liabilities": "total_liabilities",
+    "cash and cash equivalents": "cash", "total equity": "equity",
+    "operating cash flow": "operating_cash_flow", "free cash flow": "free_cash_flow",
+    "research and development": "rnd_expense", "operating expenses": "operating_expenses",
+    "return on equity": "roe", "return on tangible common equity": "rotce",
+}
+
+SCALE_WORDS = {"thousand": 1_000, "thousands": 1_000, "million": 1_000_000, "millions": 1_000_000,
+               "billion": 1_000_000_000, "billions": 1_000_000_000}
+
+NUM_RE = re.compile(r"\(?-?\$?\s?\d{1,3}(?:,\d{3})*(?:\.\d+)?\)?")
+YEAR_RE = re.compile(r"\b(19|20)\d{2}\b")
+
+
+def _num(raw: str) -> Optional[float]:
+    s = raw.strip().replace("$", "").replace(",", "").replace(" ", "")
+    neg = s.startswith("(") and s.endswith(")")
+    s = s.strip("()")
+    try:
+        v = float(s)
+    except ValueError:
+        return None
+    return -v if neg else v
+
+
+def _normalise_metric(label: str) -> Optional[str]:
+    key = re.sub(r"[^a-z ]", " ", label.lower())
+    key = re.sub(r"\s+", " ", key).strip()
+    if key in METRIC_MAP:
+        return METRIC_MAP[key]
+    for k, v in METRIC_MAP.items():
+        if key.startswith(k) or k in key:
+            return v
+    return None
+
+
+def _detect_scale(text: str, company: str) -> int:
+    low = text.lower()
+    for word, mult in SCALE_WORDS.items():
+        if f"in {word}" in low or f"({word})" in low:
+            return mult
+    if "in millions" in low or "usd millions" in low:
+        return 1_000_000
+    if "in billions" in low:
+        return 1_000_000_000
+    return 1
+
+
+def extract_from_sections(sections: list[dict], company: str, fiscal_year: Optional[int]) -> list[dict]:
+    """Table + sentence pass. Returns rows ready for financial_metrics."""
+    out: list[dict] = []
+    for sec in sections:
+        text = sec.get("text") or ""
+        if not text:
+            continue
+        scale = _detect_scale(text, company)
+        # 1) markdown table rows: | label | value | value |
+        for line in text.splitlines():
+            if not line.strip().startswith("|") or line.count("|") < 3:
+                continue
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            if not cells:
+                continue
+            label = cells[0]
+            metric = _normalise_metric(label)
+            if not metric:
+                continue
+            nums = [(_num(c), c) for c in cells[1:] if NUM_RE.fullmatch(c.strip() or "")]
+            nums = [(v, c) for v, c in nums if v is not None]
+            if not nums:
+                continue
+            value, raw = nums[0]
+            out.append({"metric": metric, "label": label[:120], "value": value, "unit": "USD",
+                        "scale": scale, "page": sec.get("page_start"), "method": "table",
+                        "section_id": sec.get("section_id"), "snippet": line[:240]})
+        # 2) prose pass: "$1.2 billion" style
+        for m in re.finditer(r"(?P<label>[A-Z][A-Za-z ]{2,40}?)\s+(?:of|was|were|totaled|reached|grew to)\s+\$?(?P<num>\d[\d,]*(?:\.\d+)?)\s*(?P<unit>billion|million|thousand)?", text):
+            label = m.group("label").strip()
+            metric = _normalise_metric(label)
+            if not metric:
+                continue
+            value = _num(m.group("num"))
+            if value is None:
+                continue
+            mult = SCALE_WORDS.get((m.group("unit") or "").lower(), scale)
+            out.append({"metric": metric, "label": label[:120], "value": value, "unit": "USD",
+                        "scale": mult, "page": sec.get("page_start"), "method": "regex",
+                        "section_id": sec.get("section_id"), "snippet": m.group(0)[:240]})
+    # keep the first (usually the most prominent) row per metric
+    seen: dict[str, dict] = {}
+    for row in out:
+        seen.setdefault(row["metric"], row)
+    rows = list(seen.values())
+    for r in rows:
+        r["company"] = company
+        r["fiscal_year"] = fiscal_year
+        r["period"] = "FY"
+    return rows
+
+
+LLM_METRIC_PROMPT = """You extract financial metrics from a filing excerpt.
+Return ONLY a JSON array. Each item: {{"metric": one of {keys}, "label": "<as printed>",
+"value": <number as printed, no currency symbol>, "scale": 1|1000|1000000|1000000000,
+"unit": "USD", "page": <page or null>, "quote": "<max 15 words from the text>"}}.
+Use null for values you cannot find. Do not invent numbers. Excerpt:
+---
+{excerpt}
+---"""
+
+
+async def extract_with_llm(llm, sections: list[dict], company: str, fiscal_year: Optional[int],
+                           max_sections: int = 3) -> list[dict]:
+    """Second pass over the most numeric sections, for metrics the tables didn't expose."""
+    if llm is None or not llm.enabled:
+        return []
+    candidates = sorted(sections, key=lambda s: -(len(re.findall(r"\d{1,3}(?:,\d{3})+", s.get("text") or ""))))
+    rows: list[dict] = []
+    for sec in candidates[:max_sections]:
+        excerpt = (sec.get("text") or "")[:6000]
+        if len(re.findall(r"\d", excerpt)) < 20:
+            continue
+        prompt = LLM_METRIC_PROMPT.format(keys=sorted(set(METRIC_MAP.values())), excerpt=excerpt)
+        try:
+            data = await llm.json_call(prompt, max_tokens=900)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("llm metric extraction failed: %s", exc)
+            continue
+        if isinstance(data, dict):
+            data = data.get("metrics") or []
+        for item in data if isinstance(data, list) else []:
+            try:
+                metric = item.get("metric")
+                if metric not in set(METRIC_MAP.values()):
+                    continue
+                value = float(item.get("value"))
+            except (TypeError, ValueError):
+                continue
+            rows.append({"metric": metric, "label": (item.get("label") or metric)[:120], "value": value,
+                         "unit": "USD", "scale": int(item.get("scale") or 1),
+                         "page": item.get("page") or sec.get("page_start"), "method": "llm",
+                         "section_id": sec.get("section_id"), "snippet": (item.get("quote") or "")[:240],
+                         "company": company, "fiscal_year": fiscal_year, "period": "FY"})
+    return rows
+
+
+def merge_rows(rule_rows: list[dict], llm_rows: list[dict]) -> list[dict]:
+    """Rules win on conflict (they read the table directly); the LLM only fills gaps."""
+    by_metric = {r["metric"]: r for r in rule_rows}
+    for r in llm_rows:
+        by_metric.setdefault(r["metric"], r)
+    return list(by_metric.values())
