@@ -33,21 +33,41 @@ def _ends_abbreviation(chunk: str) -> bool:
     return bool(re.fullmatch(r"(?:[a-z]\.)+[a-z]", token))
 
 
+BULLET = re.compile(r"^\s*(?:[*\-\u2022\u2023\u25cf]|\d+[.)])\s+", re.M)
+
+
 def split_claims(answer: str) -> list[str]:
-    """Sentences the judge can actually grade: citation markers stripped, abbreviations kept
-    inside their sentence, and truncated trailing fragments dropped rather than scored."""
-    text = re.sub(r"\s+", " ", CITE_RE.sub("", answer or "")).strip()
-    if not text:
-        return []
-    parts, start = [], 0
-    for m in SENT_SPLIT.finditer(text):
-        chunk = text[start:m.start()]
-        if _ends_abbreviation(chunk):
+    """Sentences the judge can actually grade.
+
+    Bullets become separate claims (a five-item list was one giant unverifiable sentence and
+    scored 0.0), citation markers are stripped, abbreviations stay inside their sentence, and a
+    truncated tail is dropped rather than judged.
+    """
+    text = BULLET.sub("\n", CITE_RE.sub("", answer or ""))
+    claims: list[str] = []
+    for line in re.split(r"\n+", text):
+        line = re.sub(r"\s+", " ", line.replace("**", "")).strip().strip("*").strip()
+        # a bullet's short label ("Railroad:") is formatting, not a claim about the source
+        head, sep, rest = line.partition(":")
+        if sep and len(head) <= 40 and len(rest.strip()) > 15:
+            line = rest.strip()
+        if len(line) < 15:
             continue
-        parts.append(chunk.strip())
-        start = m.end()
-    parts.append(text[start:].strip())
-    return [p for p in parts if len(p) > 15 and p.endswith((".", "!", "?"))][:12]
+        parts, start = [], 0
+        for m in SENT_SPLIT.finditer(line):
+            chunk = line[start:m.start()]
+            if _ends_abbreviation(chunk):
+                continue
+            parts.append(chunk.strip())
+            start = m.end()
+        parts.append(line[start:].strip())
+        single = len(parts) == 1
+        for p in parts:
+            if len(p) <= 15:
+                continue
+            if p.endswith((".", "!", "?")) or (single and len(p.split()) > 3):
+                claims.append(p)
+    return claims[:12]
 
 
 def cited_numbers(answer: str) -> list[str]:
