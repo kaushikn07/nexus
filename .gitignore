@@ -8,3 +8,4 @@ models/
 /tmp/
 mlruns/
 .pytest_cache/
+.cache/
