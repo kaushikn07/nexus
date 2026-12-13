@@ -62,12 +62,17 @@ async def llm_judge(llm, claims: list[str], context: str) -> Optional[float]:
     if llm is None or not llm.enabled or not claims:
         return None
     prompt = (
-        "You are grading groundedness. For each sentence, decide whether the CONTEXT entails it.\n"
-        "Return JSON {\"supported\": <count of sentences fully supported by the context>, "
-        "\"total\": <number of sentences>, \"contradicted\": <count contradicted>}.\n\n"
-        f"CONTEXT:\n{context[:6000]}\n\nSENTENCES:\n" + "\n".join(f"- {c}" for c in claims))
+        "Grade whether each sentence is supported by the CONTEXT. A sentence is supported if the "
+        "context states it or clearly implies it; it is unsupported if the context is silent or "
+        "contradicts it. Return JSON only: {\"verdicts\": [true, false, ...]} with exactly one "
+        "boolean per sentence, in order.\n\n"
+        f"CONTEXT:\n{context[:6000]}\n\nSENTENCES:\n" + "\n".join(f"{i+1}. {c}" for i, c in enumerate(claims)))
     try:
-        data = await llm.json_call(prompt, max_tokens=200, fast=True)
+        data = await llm.json_call(prompt, max_tokens=300, fast=True)
+        verdicts = data.get("verdicts") if isinstance(data, dict) else data
+        if isinstance(verdicts, list) and verdicts:
+            sup = sum(1 for v in verdicts if v is True or str(v).lower() in ("true", "yes", "1"))
+            return max(0.0, min(1.0, sup / len(verdicts)))
         total = int(data.get("total") or len(claims))
         sup = int(data.get("supported") or 0)
         return max(0.0, min(1.0, sup / max(total, 1)))

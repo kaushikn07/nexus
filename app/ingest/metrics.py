@@ -67,12 +67,35 @@ def _detect_scale(text: str, company: str) -> int:
     return 1
 
 
+FINANCIAL_HEADINGS = ("consolidated statements", "financial statements", "selected financial",
+                      "results of operations", "management discussion", "md&a", "income statement",
+                      "balance sheet", "financial highlights", "five-year", "summary of")
+
+
+STATEMENT_MARKERS = ("total revenues", "total revenue", "net earnings", "net income",
+                     "total assets", "shareholders' equity", "consolidated statements")
+
+
+def _is_financial_section(heading: str, text: str = "") -> bool:
+    h = (heading or "").lower()
+    if any(k in h for k in FINANCIAL_HEADINGS):
+        return True
+    low = (text or "")[:4000].lower()
+    return any(k in low for k in STATEMENT_MARKERS) and bool(re.search(r"\d{1,3},\d{3}", low))
+
+
 def extract_from_sections(sections: list[dict], company: str, fiscal_year: Optional[int]) -> list[dict]:
-    """Table + sentence pass. Returns rows ready for financial_metrics."""
+    """Table + sentence pass, restricted to sections that are actually financial statements.
+
+    A number scraped from an unrelated table is worse than no number, so unless a section
+    heading looks like financial statements, we do not mine it.
+    """
     out: list[dict] = []
     for sec in sections:
         text = sec.get("text") or ""
         if not text:
+            continue
+        if not _is_financial_section(sec.get("heading") or "", text):
             continue
         scale = _detect_scale(text, company)
         # 1) markdown table rows: | label | value | value |
@@ -94,7 +117,27 @@ def extract_from_sections(sections: list[dict], company: str, fiscal_year: Optio
             out.append({"metric": metric, "label": label[:120], "value": value, "unit": "USD",
                         "scale": scale, "page": sec.get("page_start"), "method": "table",
                         "section_id": sec.get("section_id"), "snippet": line[:240]})
-        # 2) prose pass: "$1.2 billion" style
+        # 2) plain-text table rows: "Total revenues      129,500   118,000"
+        for line in text.splitlines():
+            if line.strip().startswith("|") or len(line) > 200:
+                continue
+            cells = [c.strip() for c in re.split(r"\s{2,}", line.strip()) if c.strip()]
+            if len(cells) < 2:
+                continue
+            metric = _normalise_metric(cells[0])
+            if not metric:
+                continue
+            nums = []
+            for c in cells[1:]:
+                v = _num(c) if NUM_RE.fullmatch(c.replace(" ", "")) else None
+                if v is not None:
+                    nums.append(v)
+            if not nums:
+                continue
+            out.append({"metric": metric, "label": cells[0][:120], "value": nums[0], "unit": "USD",
+                        "scale": scale, "page": sec.get("page_start"), "method": "table-text",
+                        "section_id": sec.get("section_id"), "snippet": line[:240]})
+        # 3) prose pass: "$1.2 billion" style
         for m in re.finditer(r"(?P<label>[A-Z][A-Za-z ]{2,40}?)\s+(?:of|was|were|totaled|reached|grew to)\s+\$?(?P<num>\d[\d,]*(?:\.\d+)?)\s*(?P<unit>billion|million|thousand)?", text):
             label = m.group("label").strip()
             metric = _normalise_metric(label)

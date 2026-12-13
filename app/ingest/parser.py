@@ -60,7 +60,7 @@ def _table_to_markdown(rows: list[list[Optional[str]]]) -> str:
     return "\n".join(out)
 
 
-def extract_tables(path: str, max_pages: int = 60) -> list[dict]:
+def extract_tables(path: str, max_pages: int = 140) -> list[dict]:
     """Pass 2. pdfplumber is slow, so it only runs on pages that look tabular."""
     try:
         import pdfplumber
