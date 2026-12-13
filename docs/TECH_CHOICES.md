@@ -269,6 +269,24 @@ detector, not a correctness proof, and the eval harness reports the score per ca
 see what it is doing. When neither NLI nor the judge is reachable, the answer is labelled
 "unverified" rather than passing silently.
 
+**What actually runs in the deployed demo.** The DeBERTa cross-encoder is called through the
+Hugging Face Inference API, which needs a token and a warm model; on the free Render instance
+there is no HF token, so the engine reports `unavailable` and the fallback judge does the work.
+The deployed scorer is therefore Gemini grading one verdict per sentence: the answer is split
+into sentences (bullets and their short label prefixes are split off, abbreviations like "U.S."
+stay inside their sentence, truncated tails are dropped), the judge returns a verdict keyed by
+sentence number, and the score is the supported fraction. If the verdict count does not match
+the sentence count it retries once, and if it still cannot be trusted the answer is marked
+"unverified" instead of being given a number. The response carries the unsupported sentences, so
+a low score is inspectable rather than mysterious.
+
+Two consequences worth knowing. A single factual answer scores cleanly (a net-income question
+returns 1.0), while a long list of bare names scores low because a list of names is hard to
+entail from six excerpts even when every name appears in the filing. That is a property of
+sentence-level judging, not a bug, and it is why the gate is a regression signal rather than a
+correctness proof. Swapping in the NLI engine is one environment variable (an HF token) and no
+code change, which is the point of keeping the scorer behind one interface.
+
 ---
 
 ## 13. RAGAS metrics, MLflow and Neon branching in CI
