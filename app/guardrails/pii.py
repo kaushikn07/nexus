@@ -30,6 +30,17 @@ MASK = {"EMAIL_ADDRESS": "<EMAIL>", "PHONE_NUMBER": "<PHONE>", "CREDIT_CARD": "<
         "IBAN_CODE": "<IBAN>", "PERSON": "<PERSON>"}
 
 
+def _dedupe(found: list[dict]) -> list[dict]:
+    """Keep non-overlapping spans, preferring the longer match at the same start."""
+    found = sorted(found, key=lambda e: (e["start"], -(e["end"] - e["start"])))
+    out: list[dict] = []
+    for item in found:
+        if out and item["start"] < out[-1]["end"]:
+            continue
+        out.append(item)
+    return out
+
+
 @dataclass
 class PiiResult:
     entities: list[dict]
@@ -48,8 +59,10 @@ class PiiGuard:
         if prefer_presidio:
             try:
                 from presidio_analyzer import AnalyzerEngine  # noqa: F401
-                self.engine = "presidio-available"
+                self.engine = "presidio-imported"
+                self._build_analyzer()
             except Exception as exc:  # noqa: BLE001
+                self.engine = "regex"
                 log.info("presidio not importable (%s); using built-in recognizers", exc)
 
     def analyze(self, text: str, score_threshold: float = 0.5) -> PiiResult:
@@ -61,12 +74,13 @@ class PiiGuard:
                               "score": 0.85, "text": m.group(0)})
         if self.engine.startswith("presidio"):
             found = self._merge_presidio(text, found, score_threshold)
+        found = _dedupe(found)
         for item in sorted(found, key=lambda e: -e["start"]):
             redacted = redacted[:item["start"]] + MASK.get(item["type"], "<PII>") + redacted[item["end"]:]
         return PiiResult(entities=found, redacted=redacted, engine=self.engine)
 
-    def _merge_presidio(self, text: str, found: list[dict], threshold: float) -> list[dict]:
-        """Run Presidio's pattern recognizers when its analyzer can start without spaCy."""
+    def _build_analyzer(self) -> None:
+        """Presidio's pattern recognizers, without the spaCy NER engine."""
         try:
             from presidio_analyzer import AnalyzerEngine, PatternRecognizer, Pattern, RecognizerRegistry
             from presidio_analyzer.nlp_engine import NlpEngine
@@ -90,26 +104,26 @@ class PiiGuard:
                     registry.add_recognizer(getattr(mod, name)())
                 except Exception:  # noqa: BLE001
                     continue
-            analyzer = AnalyzerEngine(registry=registry, nlp_engine=_NullNlp(),
-                                      supported_languages=["en"])
-            results = analyzer.analyze(text=text, language="en")
-            self.analyzer = analyzer
+            self.analyzer = AnalyzerEngine(registry=registry, nlp_engine=_NullNlp(),
+                                           supported_languages=["en"])
             self.engine = "presidio-patterns"
+            log.info("presidio pattern recognizers ready")
+        except Exception as exc:  # noqa: BLE001
+            self.engine = "regex"
+            log.info("presidio analyzer unavailable (%s); built-in recognizers only", exc)
+
+    def _merge_presidio(self, text: str, found: list[dict], threshold: float) -> list[dict]:
+        if self.analyzer is None:
+            return found
+        try:
+            results = self.analyzer.analyze(text=text, language="en")
             for r in results:
                 if r.score >= threshold:
                     found.append({"type": r.entity_type, "start": r.start, "end": r.end,
                                   "score": float(r.score), "text": text[r.start:r.end]})
         except Exception as exc:  # noqa: BLE001
-            log.info("presidio analyzer unavailable (%s); built-in recognizers only", exc)
-            self.engine = "regex"
-        # dedupe overlapping spans
-        found.sort(key=lambda e: (e["start"], -(e["end"] - e["start"])))
-        merged: list[dict] = []
-        for item in found:
-            if merged and item["start"] < merged[-1]["end"]:
-                continue
-            merged.append(item)
-        return merged
+            log.info("presidio analyze failed (%s)", exc)
+        return found
 
     def info(self) -> dict:
         return {"engine": self.engine}
