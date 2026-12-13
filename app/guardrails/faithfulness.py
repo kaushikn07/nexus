@@ -15,13 +15,39 @@ import httpx
 
 log = logging.getLogger(__name__)
 
-SENT_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9])")
+SENT_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[\"'(\[]?[A-Z0-9])")
 CITE_RE = re.compile(r"\[(\d{1,2})\]")
+
+# Abbreviations that end with a full stop but not a sentence: splitting on them used to hand the
+# judge fragments like "Berkshire maintains a cash and U.S." which no context can support, so
+# every grounded answer scored 0.0.
+ABBREVIATIONS = {"u.s", "u.s.a", "inc", "co", "corp", "ltd", "llc", "plc", "mr", "mrs", "ms", "dr",
+                 "st", "no", "vs", "etc", "approx", "fig", "al", "jr", "sr", "jan", "feb", "mar",
+                 "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec", "n.a", "s.a"}
+
+
+def _ends_abbreviation(chunk: str) -> bool:
+    token = re.split(r"[\s(]", chunk.strip())[-1].rstrip(".!?").lower()
+    if token in ABBREVIATIONS:
+        return True
+    return bool(re.fullmatch(r"(?:[a-z]\.)+[a-z]", token))
 
 
 def split_claims(answer: str) -> list[str]:
-    parts = [p.strip() for p in SENT_SPLIT.split(answer or "") if len(p.strip()) > 15]
-    return parts[:12]
+    """Sentences the judge can actually grade: citation markers stripped, abbreviations kept
+    inside their sentence, and truncated trailing fragments dropped rather than scored."""
+    text = re.sub(r"\s+", " ", CITE_RE.sub("", answer or "")).strip()
+    if not text:
+        return []
+    parts, start = [], 0
+    for m in SENT_SPLIT.finditer(text):
+        chunk = text[start:m.start()]
+        if _ends_abbreviation(chunk):
+            continue
+        parts.append(chunk.strip())
+        start = m.end()
+    parts.append(text[start:].strip())
+    return [p for p in parts if len(p) > 15 and p.endswith((".", "!", "?"))][:12]
 
 
 def cited_numbers(answer: str) -> list[str]:
@@ -58,27 +84,61 @@ class NliScorer:
         return None
 
 
-async def llm_judge(llm, claims: list[str], context: str) -> Optional[float]:
+JUDGE_PROMPT = (
+    "Grade whether each numbered sentence is supported by the CONTEXT. A sentence is supported "
+    "if the context states it or clearly implies it; it is unsupported if the context is silent "
+    "or contradicts it. Return JSON only: {\"verdicts\": {\"1\": true, \"2\": false, ...}} with "
+    "exactly one entry per sentence number."
+)
+
+
+def _verdict_map(data) -> dict[int, bool]:
+    """Accept both the index-keyed object and the older list form."""
+    verdicts = data.get("verdicts") if isinstance(data, dict) else data
+    out: dict[int, bool] = {}
+    if isinstance(verdicts, dict):
+        for k, v in verdicts.items():
+            try:
+                out[int(str(k).strip().rstrip("."))] = (v is True or str(v).strip().lower() in
+                                                        ("true", "yes", "1", "supported"))
+            except ValueError:
+                continue
+    elif isinstance(verdicts, list):
+        for i, v in enumerate(verdicts, start=1):
+            out[i] = (v is True or str(v).strip().lower() in ("true", "yes", "1", "supported"))
+    elif isinstance(data, dict) and ("total" in data or "supported" in data):
+        total = int(data.get("total") or 0)
+        sup = int(data.get("supported") or 0)
+        for i in range(1, total + 1):
+            out[i] = i <= sup
+    return out
+
+
+async def llm_judge(llm, claims: list[str], context: str) -> Optional[dict]:
+    """Per-sentence verdicts from the fallback judge, or None when it cannot be trusted."""
     if llm is None or not llm.enabled or not claims:
         return None
-    prompt = (
-        "Grade whether each sentence is supported by the CONTEXT. A sentence is supported if the "
-        "context states it or clearly implies it; it is unsupported if the context is silent or "
-        "contradicts it. Return JSON only: {\"verdicts\": [true, false, ...]} with exactly one "
-        "boolean per sentence, in order.\n\n"
-        f"CONTEXT:\n{context[:6000]}\n\nSENTENCES:\n" + "\n".join(f"{i+1}. {c}" for i, c in enumerate(claims)))
-    try:
-        data = await llm.json_call(prompt, max_tokens=300, fast=True)
-        verdicts = data.get("verdicts") if isinstance(data, dict) else data
-        if isinstance(verdicts, list) and verdicts:
-            sup = sum(1 for v in verdicts if v is True or str(v).lower() in ("true", "yes", "1"))
-            return max(0.0, min(1.0, sup / len(verdicts)))
-        total = int(data.get("total") or len(claims))
-        sup = int(data.get("supported") or 0)
-        return max(0.0, min(1.0, sup / max(total, 1)))
-    except Exception as exc:  # noqa: BLE001
-        log.warning("judge failed: %s", exc)
-        return None
+    prompt = (f"{JUDGE_PROMPT}\n\nCONTEXT:\n{context[:6000]}\n\nSENTENCES:\n"
+              + "\n".join(f"{i}. {c}" for i, c in enumerate(claims, start=1)))
+    for attempt in (1, 2):
+        try:
+            data = await llm.json_call(prompt, max_tokens=300, fast=True)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("judge failed (attempt %s): %s", attempt, exc)
+            continue
+        verdicts = _verdict_map(data)
+        if not verdicts:
+            continue
+        missing = [i for i in range(1, len(claims) + 1) if i not in verdicts]
+        if missing and len(verdicts) * 2 < len(claims):
+            # The judge answered a different number of sentences than it was given; one retry,
+            # then refuse to score rather than report a number we cannot stand behind.
+            continue
+        supported = sum(1 for i in range(1, len(claims) + 1) if verdicts.get(i))
+        unsupported = [claims[i - 1] for i in range(1, len(claims) + 1) if not verdicts.get(i)]
+        return {"score": max(0.0, min(1.0, supported / len(claims))),
+                "claims": len(claims), "unsupported": unsupported[:6]}
+    return None
 
 
 async def score_faithfulness(answer: str, contexts: list[str], nli: NliScorer, llm) -> dict:
@@ -100,9 +160,10 @@ async def score_faithfulness(answer: str, contexts: list[str], nli: NliScorer, l
             return {"score": round(sum(scores) / len(scores), 3), "claims": len(scores),
                     "engine": nli.engine, "unsupported": unsupported}
 
-    judge = await llm_judge(llm, claims, context)
-    if judge is not None:
-        return {"score": round(judge, 3), "claims": len(claims), "engine": "llm-judge", "unsupported": []}
+    judged = await llm_judge(llm, claims, context)
+    if judged is not None:
+        return {"score": round(judged["score"], 3), "claims": judged["claims"],
+                "engine": "llm-judge", "unsupported": judged["unsupported"]}
     return {"score": None, "claims": len(claims), "engine": "unverified", "unsupported": []}
 
 

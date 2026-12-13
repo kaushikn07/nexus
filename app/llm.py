@@ -14,12 +14,14 @@ JSON_INSTRUCTION = "Respond with valid JSON only. No markdown fences, no comment
 
 
 class LLM:
-    def __init__(self, api_key: str, base_url: str, model: str, fast_model: str, timeout: float = 45.0):
+    def __init__(self, api_key: str, base_url: str, model: str, fast_model: str, timeout: float = 45.0,
+                 thinking_budget: Optional[int] = 0):
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.fast_model = fast_model
         self.timeout = timeout
+        self.thinking_budget = thinking_budget
         self.calls = 0
         self.errors = 0
 
@@ -50,6 +52,11 @@ class LLM:
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
             "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens},
         }
+        if self.thinking_budget is not None:
+            # Gemini 3 spends part of the output budget on reasoning tokens, which truncated
+            # answers and made the faithfulness judge unparseable; the demo wants latency and
+            # complete sentences, so reasoning is switched off explicitly.
+            payload["generationConfig"]["thinkingConfig"] = {"thinkingBudget": self.thinking_budget}
         if system:
             payload["systemInstruction"] = {"parts": [{"text": system}]}
         self.calls += 1
@@ -67,7 +74,8 @@ class LLM:
         return parse_json(text)
 
     def info(self) -> dict:
-        return {"enabled": self.enabled, "model": self.model, "calls": self.calls, "errors": self.errors}
+        return {"enabled": self.enabled, "model": self.model, "calls": self.calls, "errors": self.errors,
+                "thinking_budget": self.thinking_budget}
 
 
 def parse_json(text: str) -> Any:

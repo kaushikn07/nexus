@@ -138,7 +138,9 @@ class GraphStore:
         q = """
         UNWIND $entities AS name
         MATCH (en:Entity)
+        WITH name, en, [t IN split(toLower(name), ' ') WHERE size(t) > 2] AS tokens
         WHERE toLower(en.name) CONTAINS toLower(name)
+           OR any(t IN tokens WHERE toLower(en.name) CONTAINS t)
         MATCH (s:Section)-[m:MENTIONS]->(en)
         MATCH (f:Filing)-[:HAS_SECTION]->(s)
         WHERE $scope IS NULL OR f.doc_id IN $scope

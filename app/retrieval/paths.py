@@ -154,12 +154,16 @@ async def sql_search(pg: PgStore, plan, question: str, scope: list[int] | None, 
     if scope:
         args.append(scope)
         where.append(f"doc_id = ANY(${len(args)}::int[])")
-    if plan.metrics:
-        args.append(plan.metrics)
+    metrics = _metric_keys(plan.metrics)
+    if metrics:
+        args.append(metrics)
         where.append(f"metric = ANY(${len(args)}::text[])")
     if plan.companies:
+        # the classifier returns the name as written in the question ("JPMorgan", "JPMorgan Chase"),
+        # while the table stores the filing's own name; an equality test silently returned nothing
         args.append([c.lower() for c in plan.companies])
-        where.append(f"lower(company) = ANY(${len(args)}::text[])")
+        where.append("EXISTS (SELECT 1 FROM unnest($%d::text[]) AS q(name) "
+                     "WHERE lower(company) LIKE '%%' || q.name || '%%')" % len(args))
     if plan.years:
         args.append(plan.years)
         where.append(f"fiscal_year = ANY(${len(args)}::int[])")
@@ -167,12 +171,11 @@ async def sql_search(pg: PgStore, plan, question: str, scope: list[int] | None, 
               FROM financial_metrics WHERE {' AND '.join(where)}
               ORDER BY metric, fiscal_year DESC LIMIT {int(k)}"""
     rows = await pg.fetch(sql, *args)
-    if not rows and plan.metrics:
-        args = [plan.metrics]
+    if not rows and metrics:
         rows = await pg.fetch(
             """SELECT metric, label, value, unit, scale, period, company, fiscal_year, page, doc_id, snippet
                FROM financial_metrics WHERE metric = ANY($1::text[])
-               ORDER BY fiscal_year DESC LIMIT $2""", plan.metrics, k)
+               ORDER BY fiscal_year DESC LIMIT $2""", metrics, k)
     out = []
     for i, r in enumerate(rows):
         scaled = (float(r["value"]) * float(r["scale"] or 1)) if r["value"] is not None else None
@@ -183,6 +186,17 @@ async def sql_search(pg: PgStore, plan, question: str, scope: list[int] | None, 
                             {"metric": r["metric"], "value": scaled, "label": r["label"],
                              "fiscal_year": r["fiscal_year"], "snippet": r["snippet"]}))
     return out
+
+
+def _metric_keys(names: list[str]) -> list[str]:
+    """Map a question's wording ("net revenue", "total revenues") onto stored metric keys."""
+    from app.ingest.metrics import METRIC_MAP, _normalise_metric
+    keys: list[str] = []
+    for name in names or []:
+        key = _normalise_metric(str(name)) or str(name).strip().lower()
+        if key not in keys:
+            keys.append(key)
+    return keys
 
 
 def _fmt_money(v: Optional[float]) -> str:
@@ -206,14 +220,17 @@ async def graph_search(pg: PgStore, graph, plan, question: str, scope: list[int]
         entities = [w for w in re.findall(r"\b[A-Z][A-Za-z&.\-]{2,}\b", question)][:4]
     if not entities:
         return []
-    rows = await graph.sections_mentioning(entities, scope, limit=k)
+    # an empty scope list means "no document filter"; passing [] through made the Cypher
+    # `doc_id IN $scope` test fail for every row, so the graph path always came back empty
+    rows = await graph.sections_mentioning(entities, scope or None, limit=k)
     if not rows:
         return []
     ids = [r["section_id"] for r in rows]
     sec_rows = await pg.fetch(
-        """SELECT c.chunk_id, c.text, c.page, c.heading, c.doc_id, d.company
+        """SELECT c.chunk_id, c.section_id, c.text, c.page, c.heading, c.doc_id, d.company
            FROM chunks c JOIN documents d USING (doc_id)
-           WHERE c.level = 1 AND c.section_id = ANY($1::int[])""", ids)
+           WHERE c.section_id = ANY($1::int[])
+           ORDER BY c.level DESC, c.chunk_id""", ids)
     by_section: dict[int, dict] = {}
     for r in sec_rows:
         by_section.setdefault(r["section_id"], dict(r))

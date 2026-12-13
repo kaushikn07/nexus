@@ -13,6 +13,7 @@ log = logging.getLogger(__name__)
 
 METRIC_MAP = {
     "total revenue": "revenue", "total revenues": "revenue", "net revenue": "revenue",
+    "total net revenue": "revenue", "total net revenues": "revenue",
     "revenues": "revenue", "revenue": "revenue", "net sales": "revenue", "total net sales": "revenue",
     "net income": "net_income", "net earnings": "net_income", "net loss": "net_income",
     "operating income": "operating_income", "income from operations": "operating_income",
@@ -47,12 +48,41 @@ def _num(raw: str) -> Optional[float]:
 def _normalise_metric(label: str) -> Optional[str]:
     key = re.sub(r"[^a-z ]", " ", label.lower())
     key = re.sub(r"\s+", " ", key).strip()
+    # per-share lines read "Net earnings (loss) per average equivalent Class A share"; without
+    # this guard the "net earnings" substring claims them and records EPS as net income.
+    if ("per share" in key or "per average equivalent" in key) and "earnings" in key:
+        return "eps_diluted"
     if key in METRIC_MAP:
         return METRIC_MAP[key]
     for k, v in METRIC_MAP.items():
         if key.startswith(k) or k in key:
             return v
     return None
+
+
+CHANGE_PREFIXES = ("increase", "decrease", "net change", "change in", "beginning", "ending",
+                   "cash paid", "cash received", "net cash")
+# a label that describes a movement is not the balance itself
+CHANGE_LABEL_WORDS = ("beginning of", "end of the year", "change during", "net change")
+
+
+def _label_quality(label: str) -> int:
+    """3 = exact metric label, 2 = a total line, 1 = prefix match, 0 = loose substring.
+
+    Without this, "Sales and service revenues" (a component) was stored as revenue ahead of
+    "Total revenues" simply because it appears first in the statement.
+    """
+    key = re.sub(r"[^a-z ]", " ", (label or "").lower())
+    key = re.sub(r"\s+", " ", key).strip()
+    if key.startswith("total ") and key[6:] in METRIC_MAP:
+        return 4  # "Total net revenue" is the headline figure, not a component line
+    if key in METRIC_MAP:
+        return 3
+    if key.startswith("total "):
+        return 2
+    if any(key.startswith(k) for k in METRIC_MAP):
+        return 1
+    return 0
 
 
 def _detect_scale(text: str, company: str) -> int:
@@ -75,13 +105,21 @@ FINANCIAL_HEADINGS = ("consolidated statements", "financial statements", "select
 STATEMENT_MARKERS = ("total revenues", "total revenue", "net earnings", "net income",
                      "total assets", "shareholders' equity", "consolidated statements")
 
+# A filing PDF often renders a table as one token per line: the label, then "$", then the figure.
+# Those rows were invisible to the line-based passes, which is why the table came back empty.
+SKIP_TOKEN = re.compile(r"^[\$\u2014\u2013\-\*%\(\)\s]+$")
+YEAR_TOKEN = re.compile(r"^(19|20)\d{2}$")
+
 
 def _is_financial_section(heading: str, text: str = "") -> bool:
     h = (heading or "").lower()
     if any(k in h for k in FINANCIAL_HEADINGS):
         return True
     low = (text or "")[:4000].lower()
-    return any(k in low for k in STATEMENT_MARKERS) and bool(re.search(r"\d{1,3},\d{3}", low))
+    # Two distinct statement markers, not one: a single stray "total assets" in a footnote was
+    # enough to mine numbers out of it, which produced plausible-looking but wrong figures.
+    hits = sum(1 for k in STATEMENT_MARKERS if k in low)
+    return hits >= 2 and bool(re.search(r"\d{1,3},\d{3}", low))
 
 
 def extract_from_sections(sections: list[dict], company: str, fiscal_year: Optional[int]) -> list[dict]:
@@ -91,7 +129,10 @@ def extract_from_sections(sections: list[dict], company: str, fiscal_year: Optio
     heading looks like financial statements, we do not mine it.
     """
     out: list[dict] = []
-    for sec in sections:
+    def _rank(sec: dict) -> tuple[int, int]:
+        h = (sec.get("heading") or "").lower()
+        return (0 if any(k in h for k in FINANCIAL_HEADINGS) else 1, sec.get("page_start") or 0)
+    for sec in sorted(sections, key=_rank):
         text = sec.get("text") or ""
         if not text:
             continue
@@ -137,7 +178,46 @@ def extract_from_sections(sections: list[dict], company: str, fiscal_year: Optio
             out.append({"metric": metric, "label": cells[0][:120], "value": nums[0], "unit": "USD",
                         "scale": scale, "page": sec.get("page_start"), "method": "table-text",
                         "section_id": sec.get("section_id"), "snippet": line[:240]})
-        # 3) prose pass: "$1.2 billion" style
+
+        # 3) stacked cells: label on one line, "$" alone, then the figure (common PDF table layout)
+        lines = [ln.strip() for ln in text.splitlines()]
+        for idx, line in enumerate(lines):
+            if not line or len(line) > 120 or line.endswith(".") or len(line.split()) > 14:
+                continue
+            if NUM_RE.fullmatch(line.replace(" ", "")):
+                continue
+            if line.lower().startswith(CHANGE_PREFIXES):
+                continue
+            if any(w in line.lower() for w in CHANGE_LABEL_WORDS):
+                continue
+            metric = _normalise_metric(line)
+            if not metric:
+                continue
+            values: list[tuple[float, str]] = []
+            year: Optional[int] = None
+            for nxt in lines[idx + 1:idx + 10]:
+                token = nxt.strip()
+                if not token or SKIP_TOKEN.match(token):
+                    continue
+                if YEAR_TOKEN.match(token):
+                    year = year or int(token)
+                    continue
+                if NUM_RE.fullmatch(token.replace(" ", "")):
+                    val = _num(token)
+                    if val is not None:
+                        values.append((val, token))
+                else:
+                    break
+                if len(values) >= 3:
+                    break
+            if not values:
+                continue
+            out.append({"metric": metric, "label": line[:120], "value": values[0][0], "unit": "USD",
+                        "scale": scale, "page": sec.get("page_start"), "method": "stacked",
+                        "section_id": sec.get("section_id"),
+                        "snippet": (line + " " + " ".join(v[1] for v in values))[:240],
+                        "row_year": year})
+        # 4) prose pass: "$1.2 billion" style
         for m in re.finditer(r"(?P<label>[A-Z][A-Za-z ]{2,40}?)\s+(?:of|was|were|totaled|reached|grew to)\s+\$?(?P<num>\d[\d,]*(?:\.\d+)?)\s*(?P<unit>billion|million|thousand)?", text):
             label = m.group("label").strip()
             metric = _normalise_metric(label)
@@ -153,11 +233,21 @@ def extract_from_sections(sections: list[dict], company: str, fiscal_year: Optio
     # keep the first (usually the most prominent) row per metric
     seen: dict[str, dict] = {}
     for row in out:
-        seen.setdefault(row["metric"], row)
+        current = seen.get(row["metric"])
+        if current is None or _label_quality(row["label"]) > _label_quality(current["label"]):
+            seen[row["metric"]] = row
     rows = list(seen.values())
     for r in rows:
+        if r["metric"] in ("roe", "rotce", "gross_margin"):
+            r["scale"] = 1
+            r["unit"] = "%"
+        if r["metric"] in ("eps_diluted", "eps_basic"):
+            # per-share figures are already dollars: applying the statement's "in millions"
+            # scale turned $66,412 per A share into $66bn
+            r["scale"] = 1
+            r["unit"] = "USD/share"
         r["company"] = company
-        r["fiscal_year"] = fiscal_year
+        r["fiscal_year"] = r.pop("row_year", None) or fiscal_year
         r["period"] = "FY"
     return rows
 
